@@ -13,8 +13,10 @@ describe("benchmark", () => {
     if (process.env.DEBUG) {
       console.log("new Hookable():", { bytes, gzipSize });
     }
-    expect(bytes).toBeLessThan(3000);
-    expect(gzipSize).toBeLessThan(1200);
+    // Includes per-name serial queue, call-time snapshots and aggregated
+    // error collection for concurrent and re-entrant hook calls.
+    expect(bytes).toBeLessThan(4100);
+    expect(gzipSize).toBeLessThan(1650);
   });
 
   it("new HookableCore()", async () => {
@@ -26,8 +28,9 @@ describe("benchmark", () => {
     if (process.env.DEBUG) {
       console.log("new HookableCore():", { bytes, gzipSize });
     }
-    expect(bytes).toBeLessThan(655);
-    expect(gzipSize).toBeLessThan(375);
+    // Includes error-aggregating serial runner while staying dependency free.
+    expect(bytes).toBeLessThan(850);
+    expect(gzipSize).toBeLessThan(480);
   });
 });
 

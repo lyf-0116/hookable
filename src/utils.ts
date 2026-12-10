@@ -51,6 +51,13 @@ export function serial<T>(tasks: T[], function_: (task: T) => Promise<any> | any
   return tasks.reduce((promise, task) => promise.then(() => function_(task)), Promise.resolve());
 }
 
+export function aggregateErrors(errors: unknown[]): unknown {
+  if (errors.length === 1) {
+    return errors[0];
+  }
+  return new AggregateError(errors, "One or more hook errors occurred");
+}
+
 // https://developer.chrome.com/blog/devtools-modern-web-debugging/#linked-stack-traces
 
 type CreateTask = (name?: string) => {
@@ -77,17 +84,38 @@ export function callHooks(
   startIndex: number,
   task?: ReturnType<CreateTask>,
 ): Promise<any> | void {
-  for (let i = startIndex; i < hooks.length; i += 1) {
-    try {
-      const result = task ? task.run(() => hooks[i](...args)) : hooks[i](...args);
+  const errors: unknown[] = [];
+  let rejected = false;
+
+  const runNext = (index: number): Promise<any> | void => {
+    for (let i = index; i < hooks.length; i += 1) {
+      let result: any;
+      try {
+        result = task ? task.run(() => hooks[i](...args)) : hooks[i](...args);
+      } catch (error) {
+        // Keep running the remaining hooks; collect the error for the final rejection.
+        errors.push(error);
+        rejected = true;
+        continue;
+      }
       // Use thenable check to support cross-realm Promises (e.g. from vm/jiti).
       if (result && typeof (result as any).then === "function") {
-        return Promise.resolve(result).then(() => callHooks(hooks, args, i + 1, task));
+        return Promise.resolve(result).then(
+          () => runNext(i + 1),
+          (error) => {
+            errors.push(error);
+            rejected = true;
+            return runNext(i + 1);
+          },
+        );
       }
-    } catch (error) {
-      return Promise.reject(error);
     }
-  }
+    if (rejected) {
+      return Promise.reject(aggregateErrors(errors));
+    }
+  };
+
+  return runNext(startIndex);
 }
 
 export function serialTaskCaller(
@@ -107,7 +135,23 @@ export function parallelTaskCaller(
 ): Promise<any> | void {
   if (hooks.length > 0) {
     const task = createTask(name);
-    return Promise.all(hooks.map((hook) => task.run(() => hook(...args))));
+    return Promise.allSettled(hooks.map((hook) => task.run(() => hook(...args)))).then(
+      (results) => {
+        const values: any[] = [];
+        const errors: unknown[] = [];
+        for (const result of results) {
+          if (result.status === "fulfilled") {
+            values.push(result.value);
+          } else {
+            errors.push(result.reason);
+          }
+        }
+        if (errors.length > 0) {
+          return Promise.reject(aggregateErrors(errors));
+        }
+        return values;
+      },
+    );
   }
 }
 

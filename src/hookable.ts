@@ -3,7 +3,7 @@ import {
   parallelTaskCaller,
   serialTaskCaller,
   callEachWith,
-  callHooks,
+  aggregateErrors,
 } from "./utils.ts";
 
 import type { DeprecatedHook, NestedHooks, HookCallback, HookKeys } from "./types.ts";
@@ -17,11 +17,19 @@ type InferSpyEvent<HT extends Record<string, any>> = {
   };
 }[keyof HT];
 
+type QueueJob = () => any;
+type QueueState = {
+  active: number;
+  running: boolean;
+  jobs: QueueJob[];
+};
+
 export class Hookable<
   HooksT extends Record<string, any> = Record<string, HookCallback>,
   HookNameT extends HookKeys<HooksT> = HookKeys<HooksT>,
 > {
   private _hooks: { [key: string]: HookCallback[] | undefined };
+  private _hookQueues: Map<string, QueueState>;
   private _before?: HookCallback[];
   private _after?: HookCallback[];
   private _deprecatedHooks: Record<string, DeprecatedHook<HooksT>>;
@@ -29,6 +37,7 @@ export class Hookable<
 
   constructor() {
     this._hooks = {};
+    this._hookQueues = new Map();
     this._before = undefined;
     this._after = undefined;
     this._deprecatedMessages = undefined;
@@ -207,17 +216,121 @@ export class Hookable<
     if (this._before) {
       callEachWith(this._before, event);
     }
-    const result = caller(
-      this._hooks[name] ? [...this._hooks[name]] : [],
-      args as Parameters<InferCallback<HooksT, NameT>>,
-      name,
-    );
+
+    let state = this._hookQueues.get(name);
+
+    if (!state) {
+      // Fast path: no in-flight or queued call for this hook name.
+      state = { active: 0, running: false, jobs: [] };
+      this._hookQueues.set(name, state);
+      return this._dispatch(
+        state,
+        caller,
+        name,
+        args as Parameters<InferCallback<HooksT, NameT>>,
+        event,
+      );
+    }
+
+    if (state.running) {
+      // Nested callHook for the same hook name (re-entry): run it
+      // immediately against its own snapshot instead of waiting behind the
+      // outer call, which would otherwise deadlock.
+      return this._runCall(caller, name, args as Parameters<InferCallback<HooksT, NameT>>, event);
+    }
+
+    // A call is in flight. Enqueue; the dispatcher starts this job in the
+    // same microtask in which the previous call settles, snapshotting the
+    // current hook table without leaving a gap for interleaving.
+    return new Promise((resolve, reject) => {
+      state!.jobs.push(() => {
+        try {
+          resolve(
+            this._dispatch(
+              state!,
+              caller,
+              name,
+              args as Parameters<InferCallback<HooksT, NameT>>,
+              event,
+            ),
+          );
+        } catch (error) {
+          reject(error);
+        }
+      });
+    }) as ReturnType<CallFunction>;
+  }
+
+  private _dispatch<
+    NameT extends HookNameT,
+    CallFunction extends (
+      hooks: HookCallback[],
+      args: Parameters<InferCallback<HooksT, NameT>>,
+      name: NameT,
+    ) => any,
+  >(
+    state: QueueState,
+    caller: CallFunction,
+    name: NameT,
+    args: Parameters<InferCallback<HooksT, NameT>>,
+    event?: { name: NameT; args: Parameters<InferCallback<HooksT, NameT>>; context: {} },
+  ): ReturnType<CallFunction> {
+    state.active += 1;
+    state.running = true;
+    let result: any;
+    try {
+      result = this._runCall(caller, name, args, event);
+    } finally {
+      state.running = false;
+    }
     if ((result as any) instanceof Promise) {
-      return result.finally(() => {
+      return (result as Promise<any>).finally(() =>
+        this._settleQueue(name, state),
+      ) as ReturnType<CallFunction>;
+    }
+    this._settleQueue(name, state);
+    return result;
+  }
+
+  private _settleQueue<NameT extends HookNameT>(name: NameT, state: QueueState): void {
+    state.active -= 1;
+    while (state.active === 0) {
+      const nextJob = state.jobs.shift();
+      if (!nextJob) {
+        this._hookQueues.delete(name);
+        return;
+      }
+      // Run the next call's snapshot + first hook in this same microtask,
+      // before anything else can observe the settled queue. If the job
+      // stays synchronous it settles immediately and the loop drains any
+      // further queued synchronous calls.
+      nextJob();
+    }
+  }
+
+  private _runCall<
+    NameT extends HookNameT,
+    CallFunction extends (
+      hooks: HookCallback[],
+      args: Parameters<InferCallback<HooksT, NameT>>,
+      name: NameT,
+    ) => any,
+  >(
+    caller: CallFunction,
+    name: NameT,
+    args: Parameters<InferCallback<HooksT, NameT>>,
+    event?: { name: NameT; args: Parameters<InferCallback<HooksT, NameT>>; context: {} },
+  ): ReturnType<CallFunction> {
+    // Snapshot at call start: hooks added or removed while this call is
+    // running only affect subsequent calls.
+    const result = caller(this._hooks[name] ? [...this._hooks[name]!] : [], args, name);
+
+    if ((result as any) instanceof Promise) {
+      return (result as Promise<any>).finally(() => {
         if (this._after && event) {
           callEachWith(this._after, event);
         }
-      });
+      }) as ReturnType<CallFunction>;
     }
     if (this._after && event) {
       callEachWith(this._after, event);
@@ -305,6 +418,36 @@ export class HookableCore<
     if (!hooks || hooks.length === 0) {
       return;
     }
-    return callHooks(hooks.slice(), args, 0);
+    const snapshot = hooks.slice();
+    const errors: unknown[] = [];
+    let rejected = false;
+
+    const runNext = (index: number): Promise<any> | void => {
+      for (let i = index; i < snapshot.length; i += 1) {
+        let result: any;
+        try {
+          result = snapshot[i](...args);
+        } catch (error) {
+          errors.push(error);
+          rejected = true;
+          continue;
+        }
+        if (result && typeof result.then === "function") {
+          return Promise.resolve(result).then(
+            () => runNext(i + 1),
+            (error) => {
+              errors.push(error);
+              rejected = true;
+              return runNext(i + 1);
+            },
+          );
+        }
+      }
+      if (rejected) {
+        return Promise.reject(aggregateErrors(errors));
+      }
+    };
+
+    return runNext(0);
   }
 }

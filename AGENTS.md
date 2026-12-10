@@ -8,12 +8,19 @@ Lightweight, type-safe, zero-dependency awaitable hook system.
 
 - **Type:** ESM-only (`"type": "module"`)
 - **Runtime deps:** None
-- **Bundle size:** Hookable < 3KB, HookableCore < 630B gzipped
+- **Bundle size:** Hookable < 4.1KB min / < 1.65KB gzipped, HookableCore < 850B min / < 480B gzipped (enforced in `test/bundle.test.ts`)
 
 Two classes:
 
-- **`Hookable<HooksT>`** — Full-featured: deprecation chains, beforeEach/afterEach spies, serial & parallel execution
-- **`HookableCore<HooksT>`** — Minimal: only `hook()`, `removeHook()`, `callHook()` (~630B)
+- **`Hookable<HooksT>`** — Full-featured: deprecation chains, beforeEach/afterEach spies, serial & parallel execution, per-name serial queue, call-time hook snapshots, aggregated errors
+- **`HookableCore<HooksT>`** — Minimal: only `hook()`, `removeHook()`, `callHook()` with snapshot iteration and aggregated errors
+
+## Concurrency Semantics
+
+- Calls for the same hook name run serially: a new call waits for the in-flight call to settle, and its callbacks never interleave another call's. Different hook names stay independent.
+- Each call snapshots its callback list at start. Hooks added/removed while a call runs only affect the next call; re-entrant calls (a hook calling `callHook` for the same name) run immediately against their own snapshot.
+- A throwing/rejecting hook never stops the remaining hooks; all errors are collected and surfaced as a single rejection (the original error when there is exactly one, otherwise an `AggregateError`).
+- Queue bookkeeping is per hook name and is deleted once every call settles, so repeated calls do not grow internal tables.
 
 ## Source Structure
 
